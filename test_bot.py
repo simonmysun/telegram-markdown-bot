@@ -1,9 +1,10 @@
 import unittest
 from unittest.mock import ANY, Mock, patch
 
+import urllib.error
 import urllib.request
 
-from bot import TelegramBot, TelegramError, handle_update, process_update
+from bot import TelegramBot, TelegramError, _retry_delay, handle_update, process_update
 
 
 class TelegramBotTest(unittest.TestCase):
@@ -17,7 +18,25 @@ class TelegramBotTest(unittest.TestCase):
                 bot.request("getMe")
 
         self.assertTrue(raised.exception.retryable)
+        self.assertTrue(raised.exception.network)
         self.assertIn("timed out", str(raised.exception))
+
+    def test_wraps_url_error_as_network_error(self) -> None:
+        bot = TelegramBot("token")
+
+        with patch.object(
+            urllib.request,
+            "urlopen",
+            side_effect=urllib.error.URLError(
+                ConnectionResetError(104, "Connection reset by peer")
+            ),
+        ):
+            with self.assertRaises(TelegramError) as raised:
+                bot.request("getMe")
+
+        self.assertTrue(raised.exception.retryable)
+        self.assertTrue(raised.exception.network)
+        self.assertIn("reset by peer", str(raised.exception))
 
     def test_sends_rich_markdown(self) -> None:
         bot = TelegramBot("token")
@@ -91,6 +110,19 @@ class TelegramBotTest(unittest.TestCase):
 
         payload = bot.request.call_args.args[1]
         self.assertEqual(payload["results"], [])
+
+
+class RetryDelayTest(unittest.TestCase):
+    def test_uses_retry_after_when_present(self) -> None:
+        error = TelegramError("Too Many Requests", retry_after=7, error_code=429)
+        self.assertEqual(_retry_delay(error, 1), 7)
+
+    def test_uses_exponential_backoff_without_retry_after(self) -> None:
+        error = TelegramError("Network error: reset", network=True)
+        self.assertEqual(_retry_delay(error, 1), 3)
+        self.assertEqual(_retry_delay(error, 2), 6)
+        self.assertEqual(_retry_delay(error, 3), 12)
+        self.assertEqual(_retry_delay(error, 10), 60)
 
 
 class HandleUpdateTest(unittest.TestCase):

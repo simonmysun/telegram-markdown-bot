@@ -22,11 +22,13 @@ class TelegramError(Exception):
         retry_after: int | None = None,
         error_code: int | None = None,
         retryable: bool = False,
+        network: bool = False,
     ) -> None:
         super().__init__(description)
         self.retry_after = retry_after
         self.error_code = error_code
         self.retryable = retryable
+        self.network = network
 
 
 class TelegramBot:
@@ -62,10 +64,12 @@ class TelegramBot:
                 ) from error
         except urllib.error.URLError as error:
             raise TelegramError(
-                f"Network error: {error.reason}", retryable=True
+                f"Network error: {error.reason}", retryable=True, network=True
             ) from error
         except TimeoutError as error:
-            raise TelegramError(f"Network error: {error}", retryable=True) from error
+            raise TelegramError(
+                f"Network error: {error}", retryable=True, network=True
+            ) from error
 
         if not result.get("ok"):
             parameters = result.get("parameters", {})
@@ -190,11 +194,18 @@ def process_update(bot: TelegramBot, update: dict[str, Any]) -> None:
         LOG.warning("Skipping update %s: %s", update.get("update_id"), error)
 
 
+def _retry_delay(error: TelegramError, failures: int) -> int:
+    if error.retry_after is not None:
+        return error.retry_after
+    return min(3 * (2 ** (failures - 1)), 60)
+
+
 def run(bot: TelegramBot) -> None:
     bot_user = bot.request("getMe")
     LOG.info("Running as @%s", bot_user.get("username"))
 
     offset: int | None = None
+    failures = 0
     while True:
         try:
             payload: dict[str, Any] = {
@@ -210,9 +221,18 @@ def run(bot: TelegramBot) -> None:
             for update in updates:
                 process_update(bot, update)
                 offset = update["update_id"] + 1
+            failures = 0
         except TelegramError as error:
-            delay = error.retry_after or 3
-            LOG.warning("Telegram request failed; retrying in %ss: %s", delay, error)
+            failures += 1
+            delay = _retry_delay(error, failures)
+            if error.network:
+                LOG.info(
+                    "Telegram network error; retrying in %ss: %s", delay, error
+                )
+            else:
+                LOG.warning(
+                    "Telegram request failed; retrying in %ss: %s", delay, error
+                )
             time.sleep(delay)
 
 
